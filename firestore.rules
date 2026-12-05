@@ -1,0 +1,1331 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Helper Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    // Permanent fixed tester accounts (tester01..tester05) authenticated via username+password mapping
+    // Never eligible for SUPER_ADMIN or TEAM_ADMIN; strictly confined to their own UID & tenant org.
+    function isTesterIdentity() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.matches('^tester0[1-5]@users\\.siyaj\\.internal$');
+    }
+
+    function isAuthorizedWorkspacePrincipal() {
+      return isVerifiedUser() || isTesterIdentity();
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAuthorizedOwner(userId) {
+      return isAuthorizedWorkspacePrincipal() && request.auth.uid == userId;
+    }
+
+    // Platform Owner (SUPER_ADMIN) requires verified auth + out-of-band /admins/{uid} with role == 'super_admin'.
+    function isSuperAdmin() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'super_admin';
+    }
+
+    // Platform Management Team (TEAM_ADMIN) granted exclusively by SUPER_ADMIN.
+    function isTeamAdmin() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'team_admin';
+    }
+
+    function isPlatformAdmin() {
+      return isSuperAdmin() || isTeamAdmin();
+    }
+
+    function hasAdminPermission(perm) {
+      return isSuperAdmin()
+        || (
+          isTeamAdmin()
+          && 'adminPermissions' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data
+          && perm in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.adminPermissions
+        );
+    }
+
+    function isTargetSuperAdmin(targetUid) {
+      return exists(/databases/$(database)/documents/admins/$(targetUid))
+        && get(/databases/$(database)/documents/admins/$(targetUid)).data.role == 'super_admin';
+    }
+
+    function isUserNotSuspended() {
+      return !exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        || !('accountStatus' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+        || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'active';
+    }
+
+    function memberPath(orgId, uid) {
+      return /databases/$(database)/documents/organizations/$(orgId)/members/$(uid);
+    }
+
+    function invitationPath(inviteId) {
+      return /databases/$(database)/documents/invitations/$(inviteId);
+    }
+
+    function isActiveMember(orgId) {
+      return isAuthorizedWorkspacePrincipal()
+        && isUserNotSuspended()
+        && exists(memberPath(orgId, request.auth.uid))
+        && get(memberPath(orgId, request.auth.uid)).data.status == 'active';
+    }
+
+    function memberRole(orgId) {
+      return get(memberPath(orgId, request.auth.uid)).data.role;
+    }
+
+    function isOrgOwner(orgId) {
+      return isActiveMember(orgId) && memberRole(orgId) == 'owner';
+    }
+
+    function canManageProjects(orgId) {
+      return isActiveMember(orgId) && memberRole(orgId) in ['owner', 'project_manager'];
+    }
+
+    function canManageCrisesAndRecovery(orgId) {
+      return isActiveMember(orgId) && memberRole(orgId) in ['owner', 'project_manager', 'financial_analyst'];
+    }
+
+    function canManageBudgets(orgId) {
+      return isActiveMember(orgId) && memberRole(orgId) in ['owner', 'financial_analyst'];
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidTeamAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'role', 'active', 'email', 'adminPermissions', 'grantedByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'role', 'active', 'email', 'displayName', 'adminPermissions', 'grantedByUid', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.role == 'team_admin'
+        && data.active is bool
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && data.adminPermissions is list && data.adminPermissions.size() <= 10
+        && (data.adminPermissions.size() == 0 || data.adminPermissions[0] is string)
+        && isValidId(data.grantedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'preferredLanguage', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'username', 'accountType', 'platformRole', 'displayName', 'activeOrgId', 'organizationHint', 'accountStatus', 'acceptedTermsAt', 'lastActiveAt', 'preferredLanguage', 'preferredTheme', 'phoneNumber', 'jobTitle', 'bio', 'photoDataUrl', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && (!('username' in data) || (data.username is string && data.username.size() >= 3 && data.username.size() <= 32 && data.username.matches('^[a-z0-9_]+$')))
+        && (!('accountType' in data) || data.accountType in ['standard', 'username_tester'])
+        && (!('platformRole' in data) || data.platformRole in ['USER', 'TESTER'])
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.preferredLanguage in ['en', 'ar']
+        && (!('preferredTheme' in data) || data.preferredTheme in ['light', 'dark'])
+        && (!('accountStatus' in data) || data.accountStatus in ['active', 'suspended', 'deleted'])
+        && (!('acceptedTermsAt' in data) || data.acceptedTermsAt is timestamp)
+        && (!('lastActiveAt' in data) || data.lastActiveAt is timestamp)
+        && (!('organizationHint' in data) || (data.organizationHint is string && data.organizationHint.size() <= 200))
+        && (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 32))
+        && (!('jobTitle' in data) || (data.jobTitle is string && data.jobTitle.size() <= 120))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 600))
+        && (!('photoDataUrl' in data) || (data.photoDataUrl is string && data.photoDataUrl.size() <= 150000 && (data.photoDataUrl == '' || data.photoDataUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$'))))
+        && (!('activeOrgId' in data) || (data.activeOrgId is string && data.activeOrgId.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMembershipIndex(data) {
+      return data.keys().hasAll(['organizationId', 'organizationName', 'role', 'status', 'joinedAt', 'updatedAt'])
+        && data.keys().hasOnly(['organizationId', 'organizationName', 'role', 'status', 'joinedAt', 'updatedAt'])
+        && isValidId(data.organizationId)
+        && data.organizationName is string && data.organizationName.size() >= 1 && data.organizationName.size() <= 200
+        && data.role in ['owner', 'project_manager', 'financial_analyst', 'reviewer', 'viewer']
+        && data.status in ['active', 'suspended']
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrganization(data) {
+      return data.keys().hasAll(['id', 'name', 'defaultCurrency', 'fiscalYear', 'directorName', 'directorTitle', 'ownerUid', 'planId', 'subscriptionStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'sector', 'country', 'defaultCurrency', 'fiscalYear', 'directorName', 'directorTitle', 'ownerUid', 'planId', 'subscriptionStatus', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 200
+        && (!('sector' in data) || (data.sector is string && data.sector.size() <= 80))
+        && (!('country' in data) || (data.country is string && data.country.size() <= 80))
+        && data.defaultCurrency in ['USD', 'EUR', 'JOD', 'SAR', 'AED', 'EGP', 'LBP', 'TRY', 'YER']
+        && data.fiscalYear is string && data.fiscalYear.size() >= 4 && data.fiscalYear.size() <= 16
+        && data.directorName is string && data.directorName.size() >= 1 && data.directorName.size() <= 120
+        && data.directorTitle is string && data.directorTitle.size() >= 1 && data.directorTitle.size() <= 120
+        && isValidId(data.ownerUid)
+        && data.planId in ['starter_free', 'growth_ngo', 'enterprise_relief']
+        && data.subscriptionStatus in ['trial', 'active', 'pending_review', 'suspended']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrganizationMember(data) {
+      return data.keys().hasAll(['uid', 'organizationId', 'email', 'displayName', 'role', 'permissions', 'status', 'invitedByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'organizationId', 'email', 'displayName', 'role', 'permissions', 'status', 'invitedByUid', 'invitationId', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isValidId(data.organizationId)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role in ['owner', 'project_manager', 'financial_analyst', 'reviewer', 'viewer']
+        && data.permissions is list && data.permissions.size() <= 16
+        && (data.permissions.size() == 0 || data.permissions[0] is string)
+        && data.status in ['active', 'suspended']
+        && isValidId(data.invitedByUid)
+        && (!('invitationId' in data) || isValidId(data.invitationId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInvitation(data) {
+      return data.keys().hasAll(['id', 'organizationId', 'organizationName', 'invitedEmail', 'role', 'permissions', 'status', 'invitedByUid', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'organizationId', 'organizationName', 'invitedEmail', 'role', 'permissions', 'status', 'invitedByUid', 'acceptedByUid', 'expiresAt', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.organizationId)
+        && data.organizationName is string && data.organizationName.size() >= 1 && data.organizationName.size() <= 200
+        && data.invitedEmail is string && data.invitedEmail.size() >= 3 && data.invitedEmail.size() <= 254
+        && data.role in ['project_manager', 'financial_analyst', 'reviewer', 'viewer']
+        && data.permissions is list && data.permissions.size() <= 16
+        && (data.permissions.size() == 0 || data.permissions[0] is string)
+        && data.status in ['pending', 'accepted', 'revoked']
+        && isValidId(data.invitedByUid)
+        && (!('acceptedByUid' in data) || (data.acceptedByUid is string && data.acceptedByUid.size() <= 128))
+        && data.expiresAt is timestamp
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformInvitation(data) {
+      return data.keys().hasAll(['id', 'slotType', 'invitedEmail', 'status', 'invitedByUid', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'slotType', 'testerSlotNumber', 'invitedEmail', 'label', 'notes', 'adminPermissions', 'status', 'invitedByUid', 'invitedByEmail', 'acceptedByUid', 'expiresAt', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.slotType in ['tester_slot', 'team_admin']
+        && (!('testerSlotNumber' in data) || (data.testerSlotNumber is int && data.testerSlotNumber >= 1 && data.testerSlotNumber <= 5))
+        && data.invitedEmail is string && data.invitedEmail.size() >= 3 && data.invitedEmail.size() <= 254
+        && (!('label' in data) || (data.label is string && data.label.size() <= 120))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && (!('adminPermissions' in data) || (data.adminPermissions is list && data.adminPermissions.size() <= 10))
+        && data.status in ['pending', 'accepted', 'revoked']
+        && isValidId(data.invitedByUid)
+        && (!('invitedByEmail' in data) || (data.invitedByEmail is string && data.invitedByEmail.size() <= 254))
+        && (!('acceptedByUid' in data) || (data.acceptedByUid is string && data.acceptedByUid.size() <= 128))
+        && data.expiresAt is timestamp
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformAuditLog(data) {
+      return data.keys().hasAll(['id', 'actorUid', 'actorEmail', 'actorRole', 'actionType', 'summaryEn', 'summaryAr', 'createdAt'])
+        && data.keys().hasOnly(['id', 'actorUid', 'actorEmail', 'actorRole', 'actionType', 'targetId', 'targetEmail', 'summaryEn', 'summaryAr', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.actorUid)
+        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 254
+        && data.actorRole in ['super_admin', 'team_admin']
+        && data.actionType in ['user_status', 'org_update', 'team_admin_grant', 'team_admin_revoke', 'tester_invite', 'tester_revoke', 'settings_update', 'package_update']
+        && (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 128))
+        && (!('targetEmail' in data) || (data.targetEmail is string && data.targetEmail.size() <= 254))
+        && data.summaryEn is string && data.summaryEn.size() >= 1 && data.summaryEn.size() <= 500
+        && data.summaryAr is string && data.summaryAr.size() >= 1 && data.summaryAr.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPlatformSettings(data) {
+      return data.keys().hasAll(['contactEmail', 'pricingMode', 'registrationEnabled', 'verifiedTestimonials', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['contactEmail', 'pricingMode', 'registrationEnabled', 'maintenanceNoticeAr', 'maintenanceNoticeEn', 'verifiedTestimonials', 'updatedByUid', 'updatedAt'])
+        && data.contactEmail is string && data.contactEmail.size() >= 3 && data.contactEmail.size() <= 254
+        && data.pricingMode in ['free_pilot', 'custom_tiers']
+        && data.registrationEnabled is bool
+        && (!('maintenanceNoticeAr' in data) || (data.maintenanceNoticeAr is string && data.maintenanceNoticeAr.size() <= 400))
+        && (!('maintenanceNoticeEn' in data) || (data.maintenanceNoticeEn is string && data.maintenanceNoticeEn.size() <= 400))
+        && data.verifiedTestimonials is list && data.verifiedTestimonials.size() <= 20
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll(['id', 'organizationId', 'createdByUid', 'name', 'sector', 'originalBudget', 'currency', 'startDate', 'endDate', 'progress', 'status', 'description', 'activities', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'organizationId', 'createdByUid', 'name', 'sector', 'originalBudget', 'currency', 'startDate', 'endDate', 'progress', 'status', 'description', 'activities', 'donorProfileId', 'maxAdminBudgetSharePct', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.organizationId)
+        && isValidId(data.createdByUid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && data.sector is string && data.sector.size() >= 1 && data.sector.size() <= 60
+        && data.originalBudget is number && data.originalBudget > 0
+        && data.currency is string && data.currency.size() >= 3 && data.currency.size() <= 10
+        && data.startDate is string && data.startDate.size() >= 4 && data.startDate.size() <= 30
+        && data.endDate is string && data.endDate.size() >= 4 && data.endDate.size() <= 30
+        && data.progress is number && data.progress >= 0 && data.progress <= 100
+        && data.status in ['active', 'at_risk', 'critical', 'recovering', 'completed']
+        && data.description is string && data.description.size() <= 3000
+        && data.activities is list && data.activities.size() <= 50
+        && (!('donorProfileId' in data) || (data.donorProfileId is string && data.donorProfileId.size() <= 128))
+        && (!('maxAdminBudgetSharePct' in data) || (data.maxAdminBudgetSharePct is number && data.maxAdminBudgetSharePct >= 0 && data.maxAdminBudgetSharePct <= 100 && (data.maxAdminBudgetSharePct - data.maxAdminBudgetSharePct) == 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCrisis(data) {
+      return data.keys().hasAll(['id', 'organizationId', 'createdByUid', 'projectId', 'title', 'crisisType', 'description', 'costImpact', 'scheduleDelayDays', 'affectedActivityIds', 'severity', 'crisisDate', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'organizationId', 'createdByUid', 'projectId', 'title', 'crisisType', 'description', 'costImpact', 'scheduleDelayDays', 'affectedActivityIds', 'severity', 'crisisDate', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.organizationId)
+        && isValidId(data.createdByUid)
+        && isValidId(data.projectId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.crisisType is string && data.crisisType.size() >= 1 && data.crisisType.size() <= 60
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 4000
+        && data.costImpact is number && data.costImpact >= 0
+        && data.scheduleDelayDays is number && data.scheduleDelayDays >= 0
+        && data.affectedActivityIds is list && data.affectedActivityIds.size() <= 50
+        && data.severity in ['low', 'medium', 'high', 'critical']
+        && data.crisisDate is string && data.crisisDate.size() >= 4 && data.crisisDate.size() <= 30
+        && data.status in ['open', 'analyzing', 'plan_adopted']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRecoveryPlan(data) {
+      return data.keys().hasAll(['id', 'organizationId', 'createdByUid', 'crisisId', 'projectId', 'language', 'source', 'selectedScenarioType', 'scenarios', 'generatedAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'organizationId', 'createdByUid', 'crisisId', 'projectId', 'language', 'source', 'modelName', 'selectedScenarioType', 'scenarios', 'generatedAt', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.organizationId)
+        && isValidId(data.createdByUid)
+        && isValidId(data.crisisId)
+        && isValidId(data.projectId)
+        && data.language in ['en', 'ar']
+        && data.source in ['gemini_ai', 'demo_simulation']
+        && (!('modelName' in data) || (data.modelName is string && data.modelName.size() <= 100))
+        && data.selectedScenarioType in ['conservative', 'balanced', 'emergency']
+        && data.scenarios is list && data.scenarios.size() >= 1 && data.scenarios.size() <= 5
+        && data.generatedAt is string && data.generatedAt.size() <= 60
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isFiniteNonNegativeNumber(val) {
+      return val is number && val >= 0 && (val - val) == 0;
+    }
+
+    function isValidShockParams(sp) {
+      return sp is map
+        && sp.keys().hasAll(['inflationPct', 'delayDays', 'adminReductionCapPct'])
+        && sp.keys().hasOnly(['inflationPct', 'delayDays', 'adminReductionCapPct', 'maxAdminBudgetSharePct', 'availableCeilingOverride'])
+        && sp.inflationPct is number && sp.inflationPct >= 0 && sp.inflationPct <= 100 && (sp.inflationPct - sp.inflationPct) == 0
+        && sp.delayDays is number && sp.delayDays >= 0 && sp.delayDays <= 365 && (sp.delayDays - sp.delayDays) == 0
+        && sp.adminReductionCapPct is number && sp.adminReductionCapPct >= 0 && sp.adminReductionCapPct <= 80 && (sp.adminReductionCapPct - sp.adminReductionCapPct) == 0
+        && (!('maxAdminBudgetSharePct' in sp) || (sp.maxAdminBudgetSharePct is number && sp.maxAdminBudgetSharePct >= 0 && sp.maxAdminBudgetSharePct <= 100 && (sp.maxAdminBudgetSharePct - sp.maxAdminBudgetSharePct) == 0))
+        && (!('availableCeilingOverride' in sp) || isFiniteNonNegativeNumber(sp.availableCeilingOverride));
+    }
+
+    function isValidBudgetPlan(data) {
+      return data.keys().hasAll(['id', 'organizationId', 'updatedByUid', 'projectId', 'currency', 'availableBudget', 'categories', 'assumptions', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'organizationId', 'updatedByUid', 'projectId', 'crisisId', 'recoveryPlanId', 'currency', 'availableBudget', 'categories', 'assumptions', 'shockParams', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.organizationId)
+        && isValidId(data.updatedByUid)
+        && isValidId(data.projectId)
+        && (!('crisisId' in data) || (data.crisisId is string && data.crisisId.size() <= 128))
+        && (!('recoveryPlanId' in data) || (data.recoveryPlanId is string && data.recoveryPlanId.size() <= 128))
+        && data.currency is string && data.currency.size() >= 3 && data.currency.size() <= 10
+        && isFiniteNonNegativeNumber(data.availableBudget)
+        && data.categories is list && data.categories.size() <= 20
+        && data.assumptions is list && data.assumptions.size() <= 30
+        && (!('shockParams' in data) || isValidShockParams(data.shockParams))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'organizationId', 'actorUid', 'actorEmail', 'type', 'titleEn', 'titleAr', 'detailEn', 'detailAr', 'createdAt'])
+        && data.keys().hasOnly(['id', 'organizationId', 'actorUid', 'actorEmail', 'type', 'titleEn', 'titleAr', 'detailEn', 'detailAr', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.organizationId)
+        && isValidId(data.actorUid)
+        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 254
+        && data.type in ['project', 'crisis', 'recovery', 'budget', 'report', 'member', 'billing']
+        && data.titleEn is string && data.titleEn.size() <= 250
+        && data.titleAr is string && data.titleAr.size() <= 250
+        && data.detailEn is string && data.detailEn.size() <= 500
+        && data.detailAr is string && data.detailAr.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTenantDocument(data) {
+      return data.keys().hasAll(['id', 'organizationId', 'originalName', 'mimeType', 'extension', 'sizeBytes', 'sha256', 'chunkCount', 'chunkSizeBytes', 'storageBackend', 'uploadedByUid', 'uploadedByEmail', 'category', 'uploadedAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'organizationId', 'projectId', 'originalName', 'mimeType', 'extension', 'sizeBytes', 'sha256', 'chunkCount', 'chunkSizeBytes', 'storageBackend', 'uploadedByUid', 'uploadedByEmail', 'category', 'notes', 'uploadedAt', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.organizationId)
+        && (!('projectId' in data) || isValidId(data.projectId))
+        && data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 140
+        && data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 120
+        && data.extension in ['.pdf', '.png', '.jpg', '.jpeg', '.docx', '.xlsx', '.csv', '.txt']
+        && data.sizeBytes is int && data.sizeBytes >= 1 && data.sizeBytes <= 2097152
+        && data.sha256 is string && data.sha256.size() == 64 && data.sha256.matches('^[a-f0-9]{64}$')
+        && data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 6
+        && data.chunkSizeBytes is int && data.chunkSizeBytes >= 1 && data.chunkSizeBytes <= 614400
+        && data.storageBackend == 'firestore_chunked'
+        && isValidId(data.uploadedByUid)
+        && data.uploadedByEmail is string && data.uploadedByEmail.size() <= 254
+        && data.category in ['contract', 'budget_sheet', 'donor_brief', 'crisis_evidence', 'other']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 400))
+        && data.uploadedAt is string && data.uploadedAt.size() >= 10 && data.uploadedAt.size() <= 60
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTenantDocumentChunk(data) {
+      return data.keys().hasAll(['id', 'organizationId', 'docId', 'chunkIndex', 'dataBase64', 'byteLength', 'uploadedByUid', 'createdAt'])
+        && data.keys().hasOnly(['id', 'organizationId', 'docId', 'chunkIndex', 'dataBase64', 'byteLength', 'uploadedByUid', 'createdAt'])
+        && data.id is string && data.id.matches('^chunk_[0-5]$')
+        && isValidId(data.organizationId)
+        && isValidId(data.docId)
+        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 6
+        && data.dataBase64 is string && data.dataBase64.size() >= 1 && data.dataBase64.size() <= 840000
+        && data.byteLength is int && data.byteLength >= 1 && data.byteLength <= 614400
+        && isValidId(data.uploadedByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPlatformStorageQuota(data) {
+      return data.keys().hasAll(['id', 'totalRawBytes', 'totalFiles', 'maxRawBytes', 'maxFiles', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'totalRawBytes', 'totalFiles', 'maxRawBytes', 'maxFiles', 'updatedAt'])
+        && data.id == 'documentStorage'
+        && data.totalRawBytes is int && data.totalRawBytes >= 0 && data.totalRawBytes <= 524288000
+        && data.totalFiles is int && data.totalFiles >= 0 && data.totalFiles <= 400
+        && data.maxRawBytes == 524288000
+        && data.maxFiles == 400
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTenantDocumentAnalysis(data) {
+      return data.keys().hasAll(['id', 'organizationId', 'docId', 'analyzedAt', 'createdByUid', 'analysisJson', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'organizationId', 'docId', 'projectId', 'analyzedAt', 'createdByUid', 'analysisJson', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.organizationId)
+        && isValidId(data.docId)
+        && (!('projectId' in data) || isValidId(data.projectId))
+        && data.analyzedAt is string && data.analyzedAt.size() >= 10 && data.analyzedAt.size() <= 60
+        && isValidId(data.createdByUid)
+        && data.analysisJson is string && data.analysisJson.size() >= 2 && data.analysisJson.size() <= 350000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTenantDocumentApproval(data) {
+      return data.keys().hasAll(['id', 'organizationId', 'projectId', 'approvedByUid', 'approvedAt', 'snapshotJson', 'createdAt'])
+        && data.keys().hasOnly(['id', 'organizationId', 'projectId', 'approvedByUid', 'approvedAt', 'snapshotJson', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.organizationId)
+        && isValidId(data.projectId)
+        && isValidId(data.approvedByUid)
+        && data.approvedAt is string && data.approvedAt.size() >= 10 && data.approvedAt.size() <= 60
+        && data.snapshotJson is string && data.snapshotJson.size() >= 2 && data.snapshotJson.size() <= 120000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSubscriptionPlan(data) {
+      return data.keys().hasAll(['id', 'nameEn', 'nameAr', 'monthlyPriceUsd', 'maxProjects', 'maxMembers', 'aiAnalysisEnabled', 'active', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'nameEn', 'nameAr', 'monthlyPriceUsd', 'maxProjects', 'maxMembers', 'aiAnalysisEnabled', 'active', 'updatedAt'])
+        && isValidId(data.id)
+        && data.nameEn is string && data.nameEn.size() >= 1 && data.nameEn.size() <= 120
+        && data.nameAr is string && data.nameAr.size() >= 1 && data.nameAr.size() <= 120
+        && data.monthlyPriceUsd is number && data.monthlyPriceUsd >= 0
+        && data.maxProjects is number && data.maxProjects >= 1
+        && data.maxMembers is number && data.maxMembers >= 1
+        && data.aiAnalysisEnabled is bool
+        && data.active is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentSubmission(data) {
+      return data.keys().hasAll(['id', 'organizationId', 'organizationName', 'submittedByUid', 'submittedByEmail', 'planId', 'amountUsd', 'paymentMethod', 'referenceNumber', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'organizationId', 'organizationName', 'submittedByUid', 'submittedByEmail', 'planId', 'amountUsd', 'paymentMethod', 'referenceNumber', 'notes', 'status', 'reviewedByUid', 'reviewNotes', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.organizationId)
+        && data.organizationName is string && data.organizationName.size() >= 1 && data.organizationName.size() <= 200
+        && isValidId(data.submittedByUid)
+        && data.submittedByEmail is string && data.submittedByEmail.size() >= 3 && data.submittedByEmail.size() <= 254
+        && data.planId in ['starter_free', 'growth_ngo', 'enterprise_relief']
+        && data.amountUsd is number && data.amountUsd >= 0
+        && data.paymentMethod in ['kuraimi_bank', 'cac_bank', 'tadhamon_bank', 'jawali_wallet', 'wire_transfer', 'cash_office']
+        && data.referenceNumber is string && data.referenceNumber.size() >= 3 && data.referenceNumber.size() <= 120
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && data.status in ['pending', 'approved', 'rejected']
+        && (!('reviewedByUid' in data) || (data.reviewedByUid is string && data.reviewedByUid.size() <= 128))
+        && (!('reviewNotes' in data) || (data.reviewNotes is string && data.reviewNotes.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIntegrationSecret(data) {
+      return data.keys().hasAll(['provider', 'alg', 'ivBase64', 'tagBase64', 'ciphertextBase64', 'keyFingerprint', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['provider', 'alg', 'ivBase64', 'tagBase64', 'ciphertextBase64', 'keyFingerprint', 'updatedByUid', 'updatedAt'])
+        && data.provider in ['trello', 'asana']
+        && data.alg == 'aes-256-gcm'
+        && data.ivBase64 is string && data.ivBase64.size() >= 8 && data.ivBase64.size() <= 64
+        && data.tagBase64 is string && data.tagBase64.size() >= 8 && data.tagBase64.size() <= 64
+        && data.ciphertextBase64 is string && data.ciphertextBase64.size() >= 16 && data.ciphertextBase64.size() <= 32000
+        && data.keyFingerprint is string && data.keyFingerprint.size() >= 6 && data.keyFingerprint.size() <= 64
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIntegrationStatus(data) {
+      return data.keys().hasAll(['provider', 'connected', 'accountName', 'workspaceName', 'scopesJson', 'tokenExpiresAt', 'lastTestedAt', 'lastSyncAt', 'lastSyncStatus', 'lastSyncSummaryJson', 'lastError', 'linkedProjectsJson', 'twoWayApprovedByOwner', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['provider', 'connected', 'accountName', 'workspaceName', 'scopesJson', 'tokenExpiresAt', 'lastTestedAt', 'lastSyncAt', 'lastSyncStatus', 'lastSyncSummaryJson', 'lastError', 'linkedProjectsJson', 'twoWayApprovedByOwner', 'updatedByUid', 'updatedAt'])
+        && data.provider in ['trello', 'asana']
+        && data.connected is bool
+        && data.accountName is string && data.accountName.size() <= 200
+        && data.workspaceName is string && data.workspaceName.size() <= 200
+        && data.scopesJson is string && data.scopesJson.size() <= 4000
+        && data.tokenExpiresAt is string && data.tokenExpiresAt.size() <= 80
+        && data.lastTestedAt is string && data.lastTestedAt.size() <= 80
+        && data.lastSyncAt is string && data.lastSyncAt.size() <= 80
+        && data.lastSyncStatus is string && data.lastSyncStatus.size() <= 40
+        && data.lastSyncSummaryJson is string && data.lastSyncSummaryJson.size() <= 4000
+        && data.lastError is string && data.lastError.size() <= 500
+        && data.linkedProjectsJson is string && data.linkedProjectsJson.size() <= 20000
+        && data.twoWayApprovedByOwner is bool
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIntegrationSyncLog(data) {
+      return data.keys().hasAll(['id', 'provider', 'mode', 'status', 'startedAt', 'finishedAt', 'payloadJson', 'actorUid', 'createdAt'])
+        && data.keys().hasOnly(['id', 'provider', 'mode', 'status', 'startedAt', 'finishedAt', 'payloadJson', 'actorUid', 'createdAt'])
+        && isValidId(data.id)
+        && data.provider in ['trello', 'asana']
+        && data.mode in ['import', 'export', 'two_way']
+        && data.status in ['preview', 'completed', 'partial', 'failed']
+        && data.startedAt is string && data.startedAt.size() <= 80
+        && data.finishedAt is string && data.finishedAt.size() <= 80
+        && data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 60000
+        && isValidId(data.actorUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidIntegrationMappingConfig(data) {
+      return data.keys().hasAll(['mappingsJson', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['mappingsJson', 'updatedByUid', 'updatedAt'])
+        && data.mappingsJson is string && data.mappingsJson.size() >= 2 && data.mappingsJson.size() <= 60000
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDonorProfile(data) {
+      return data.keys().hasAll(['id', 'organizationId', 'name', 'isTemplate', 'payloadJson', 'updatedByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'organizationId', 'name', 'code', 'isTemplate', 'maxAdminBudgetSharePct', 'payloadJson', 'updatedByUid', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.organizationId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && (!('code' in data) || (data.code is string && data.code.size() <= 40))
+        && data.isTemplate is bool
+        && (!('maxAdminBudgetSharePct' in data) || (data.maxAdminBudgetSharePct is number && data.maxAdminBudgetSharePct >= 0 && data.maxAdminBudgetSharePct <= 100 && (data.maxAdminBudgetSharePct - data.maxAdminBudgetSharePct) == 0))
+        && data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 60000
+        && isValidId(data.updatedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidShockRun(data) {
+      return data.keys().hasAll(['id', 'organizationId', 'projectId', 'createdByUid', 'actorEmail', 'summaryJson', 'createdAt'])
+        && data.keys().hasOnly(['id', 'organizationId', 'projectId', 'createdByUid', 'actorEmail', 'presetLabel', 'summaryJson', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.organizationId)
+        && isValidId(data.projectId)
+        && isValidId(data.createdByUid)
+        && data.actorEmail is string && data.actorEmail.size() <= 254
+        && (!('presetLabel' in data) || (data.presetLabel is string && data.presetLabel.size() <= 140))
+        && data.summaryJson is string && data.summaryJson.size() >= 2 && data.summaryJson.size() <= 60000
+        && data.createdAt is timestamp;
+    }
+
+    // 4. Connection Health Probe Doc (non-PII, read-only single doc)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // 5. Platform Admins (SUPER_ADMIN immutable via client; TEAM_ADMIN managed strictly by SUPER_ADMIN)
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid)
+        && ((isVerifiedOwner(adminUid) && resource.data.active == true) || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(adminUid)
+        && isSuperAdmin()
+        && adminUid != request.auth.uid
+        && isValidTeamAdminRecord(incoming())
+        && incoming().uid == adminUid
+        && incoming().role == 'team_admin'
+        && incoming().grantedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(adminUid)
+        && isSuperAdmin()
+        && adminUid != request.auth.uid
+        && existing().role == 'team_admin'
+        && isValidTeamAdminRecord(incoming())
+        && incoming().uid == existing().uid
+        && incoming().role == 'team_admin'
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(adminUid)
+        && isSuperAdmin()
+        && adminUid != request.auth.uid
+        && existing().role == 'team_admin';
+    }
+
+    // 6. User Profiles & Personal Membership Index
+    match /users/{userId} {
+      allow get: if isValidId(userId)
+        && (isOwner(userId) || hasAdminPermission('manage_users') || hasAdminPermission('view_stats'));
+      allow list: if hasAdminPermission('manage_users') || hasAdminPermission('view_stats');
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && (!('accountStatus' in incoming()) || incoming().accountStatus == 'active')
+        && (!('acceptedTermsAt' in incoming()) || incoming().acceptedTermsAt == request.time)
+        && (!('lastActiveAt' in incoming()) || incoming().lastActiveAt == request.time)
+        && (
+          (
+            isTesterIdentity()
+            && 'username' in incoming()
+            && incoming().username.matches('^tester0[1-5]$')
+            && incoming().email.lower() == (incoming().username + '@users.siyaj.internal')
+            && incoming().email.lower() == request.auth.token.email.lower()
+            && incoming().accountType == 'username_tester'
+            && incoming().platformRole == 'TESTER'
+          )
+          || (
+            !isTesterIdentity()
+            && (!('accountType' in incoming()) || incoming().accountType == 'standard')
+            && (!('platformRole' in incoming()) || incoming().platformRole == 'USER')
+            && !('username' in incoming())
+          )
+        )
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && resource != null
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isOwner(userId)
+            && isUserNotSuspended()
+            && (!('lastActiveAt' in incoming()) || incoming().lastActiveAt == request.time || ('lastActiveAt' in existing() && incoming().lastActiveAt == existing().lastActiveAt))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'activeOrgId', 'organizationHint', 'preferredLanguage', 'preferredTheme', 'phoneNumber', 'jobTitle', 'bio', 'photoDataUrl', 'lastActiveAt', 'updatedAt'])
+          )
+          || (
+            hasAdminPermission('manage_users')
+            && userId != request.auth.uid
+            && !isTargetSuperAdmin(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['accountStatus', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+
+      match /memberships/{orgId} {
+        allow get: if isValidId(userId) && isValidId(orgId)
+          && (isOwner(userId) || hasAdminPermission('manage_users') || hasAdminPermission('view_stats'));
+        allow list: if isOwner(userId) || hasAdminPermission('manage_users') || hasAdminPermission('view_stats');
+        allow create: if isValidId(userId) && isValidId(orgId)
+          && isAuthorizedOwner(userId)
+          && isUserNotSuspended()
+          && isValidMembershipIndex(incoming())
+          && incoming().organizationId == orgId
+          && incoming().status == 'active'
+          && incoming().joinedAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(memberPath(orgId, request.auth.uid))
+          && getAfter(memberPath(orgId, request.auth.uid)).data.role == incoming().role
+          && getAfter(memberPath(orgId, request.auth.uid)).data.status == 'active'
+          && (
+            (incoming().role == 'owner' && getAfter(/databases/$(database)/documents/organizations/$(orgId)).data.ownerUid == request.auth.uid)
+            || incoming().role != 'owner'
+          );
+        allow update: if isValidId(userId) && isValidId(orgId)
+          && isAuthorizedOwner(userId)
+          && isUserNotSuspended()
+          && isValidMembershipIndex(incoming())
+          && incoming().organizationId == existing().organizationId
+          && incoming().role == existing().role
+          && incoming().status == existing().status
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['organizationName', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(orgId) && isAuthorizedOwner(userId);
+      }
+    }
+
+    // 7. Tenant Organizations & Subcollections
+    match /organizations/{orgId} {
+      allow get: if isValidId(orgId) && (isActiveMember(orgId) || isPlatformAdmin());
+      allow list: if (isAuthorizedWorkspacePrincipal() && isUserNotSuspended() && resource.data.ownerUid == request.auth.uid) || isPlatformAdmin();
+      allow create: if isValidId(orgId)
+        && isAuthorizedWorkspacePrincipal()
+        && isUserNotSuspended()
+        && isValidOrganization(incoming())
+        && incoming().id == orgId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().planId == 'starter_free'
+        && incoming().subscriptionStatus == 'trial'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(memberPath(orgId, request.auth.uid))
+        && getAfter(memberPath(orgId, request.auth.uid)).data.role == 'owner'
+        && getAfter(memberPath(orgId, request.auth.uid)).data.uid == request.auth.uid;
+
+      allow update: if isValidId(orgId)
+        && isValidOrganization(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (hasAdminPermission('manage_orgs') && incoming().diff(existing()).affectedKeys().hasOnly(['planId', 'subscriptionStatus', 'updatedAt']))
+          || (isOrgOwner(orgId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sector', 'country', 'defaultCurrency', 'fiscalYear', 'directorName', 'directorTitle', 'updatedAt']))
+        );
+
+      allow delete: if false;
+
+      // Memberships within {orgId}
+      match /members/{memberUid} {
+        allow get: if isValidId(orgId) && isValidId(memberUid)
+          && (isAuthorizedOwner(memberUid) || isActiveMember(orgId) || isPlatformAdmin());
+        allow list: if isActiveMember(orgId) || isPlatformAdmin();
+
+        allow create: if isValidId(orgId) && isValidId(memberUid)
+          && isAuthorizedWorkspacePrincipal()
+          && isUserNotSuspended()
+          && isValidOrganizationMember(incoming())
+          && incoming().uid == memberUid
+          && incoming().organizationId == orgId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            (
+              memberUid == request.auth.uid
+              && incoming().role == 'owner'
+              && incoming().status == 'active'
+              && incoming().invitedByUid == request.auth.uid
+              && !('invitationId' in incoming())
+              && !exists(/databases/$(database)/documents/organizations/$(orgId))
+              && existsAfter(/databases/$(database)/documents/organizations/$(orgId))
+              && getAfter(/databases/$(database)/documents/organizations/$(orgId)).data.ownerUid == request.auth.uid
+            )
+            || (
+              memberUid == request.auth.uid
+              && 'invitationId' in incoming()
+              && isValidId(incoming().invitationId)
+              && exists(invitationPath(incoming().invitationId))
+              && get(invitationPath(incoming().invitationId)).data.organizationId == orgId
+              && get(invitationPath(incoming().invitationId)).data.status == 'pending'
+              && get(invitationPath(incoming().invitationId)).data.expiresAt is timestamp
+              && get(invitationPath(incoming().invitationId)).data.expiresAt > request.time
+              && request.auth.token.email is string
+              && get(invitationPath(incoming().invitationId)).data.invitedEmail.lower() == request.auth.token.email.lower()
+              && incoming().email.lower() == request.auth.token.email.lower()
+              && incoming().role != 'owner'
+              && incoming().role == get(invitationPath(incoming().invitationId)).data.role
+              && incoming().permissions == get(invitationPath(incoming().invitationId)).data.permissions
+              && incoming().invitedByUid == get(invitationPath(incoming().invitationId)).data.invitedByUid
+              && incoming().status == 'active'
+              && getAfter(invitationPath(incoming().invitationId)).data.status == 'accepted'
+              && getAfter(invitationPath(incoming().invitationId)).data.acceptedByUid == request.auth.uid
+            )
+          );
+
+        allow update: if isValidId(orgId) && isValidId(memberUid)
+          && isOrgOwner(orgId)
+          && memberUid != request.auth.uid
+          && isValidOrganizationMember(incoming())
+          && incoming().uid == existing().uid
+          && incoming().organizationId == existing().organizationId
+          && incoming().email == existing().email
+          && incoming().role != 'owner'
+          && existing().role != 'owner'
+          && incoming().invitedByUid == existing().invitedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'permissions', 'status', 'updatedAt']);
+
+        allow delete: if isValidId(orgId) && isValidId(memberUid)
+          && isOrgOwner(orgId)
+          && memberUid != request.auth.uid
+          && existing().role != 'owner';
+      }
+
+      // Tenant Projects
+      match /projects/{projectId} {
+        allow get, list: if isActiveMember(orgId) || isPlatformAdmin();
+        allow create: if isValidId(orgId) && isValidId(projectId)
+          && canManageProjects(orgId)
+          && isValidProject(incoming())
+          && incoming().id == projectId
+          && incoming().organizationId == orgId
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(projectId)
+          && canManageProjects(orgId)
+          && isValidProject(incoming())
+          && incoming().id == existing().id
+          && incoming().organizationId == existing().organizationId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sector', 'originalBudget', 'currency', 'startDate', 'endDate', 'progress', 'status', 'description', 'activities', 'donorProfileId', 'maxAdminBudgetSharePct', 'updatedAt']);
+        allow delete: if isValidId(orgId) && isValidId(projectId) && isOrgOwner(orgId);
+      }
+
+      // Tenant Crises
+      match /crises/{crisisId} {
+        allow get, list: if isActiveMember(orgId) || isPlatformAdmin();
+        allow create: if isValidId(orgId) && isValidId(crisisId)
+          && canManageCrisesAndRecovery(orgId)
+          && isValidCrisis(incoming())
+          && incoming().id == crisisId
+          && incoming().organizationId == orgId
+          && incoming().createdByUid == request.auth.uid
+          && exists(/databases/$(database)/documents/organizations/$(orgId)/projects/$(incoming().projectId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(crisisId)
+          && canManageCrisesAndRecovery(orgId)
+          && isValidCrisis(incoming())
+          && incoming().id == existing().id
+          && incoming().organizationId == existing().organizationId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().projectId == existing().projectId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'crisisType', 'description', 'costImpact', 'scheduleDelayDays', 'affectedActivityIds', 'severity', 'crisisDate', 'status', 'updatedAt']);
+        allow delete: if isValidId(orgId) && isValidId(crisisId) && isOrgOwner(orgId);
+      }
+
+      // Tenant Recovery Plans
+      match /recoveryPlans/{planId} {
+        allow get, list: if isActiveMember(orgId) || isPlatformAdmin();
+        allow create: if isValidId(orgId) && isValidId(planId)
+          && canManageCrisesAndRecovery(orgId)
+          && isValidRecoveryPlan(incoming())
+          && incoming().id == planId
+          && incoming().organizationId == orgId
+          && incoming().createdByUid == request.auth.uid
+          && exists(/databases/$(database)/documents/organizations/$(orgId)/projects/$(incoming().projectId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(planId)
+          && canManageCrisesAndRecovery(orgId)
+          && isValidRecoveryPlan(incoming())
+          && incoming().id == existing().id
+          && incoming().organizationId == existing().organizationId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().crisisId == existing().crisisId
+          && incoming().projectId == existing().projectId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['selectedScenarioType', 'scenarios', 'source', 'modelName', 'generatedAt', 'language', 'updatedAt']);
+        allow delete: if isValidId(orgId) && isValidId(planId) && isOrgOwner(orgId);
+      }
+
+      // Tenant Budget Plans
+      match /budgetPlans/{budgetId} {
+        allow get, list: if isActiveMember(orgId) || isPlatformAdmin();
+        allow create: if isValidId(orgId) && isValidId(budgetId)
+          && canManageBudgets(orgId)
+          && isValidBudgetPlan(incoming())
+          && incoming().id == budgetId
+          && incoming().organizationId == orgId
+          && incoming().updatedByUid == request.auth.uid
+          && exists(/databases/$(database)/documents/organizations/$(orgId)/projects/$(incoming().projectId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(budgetId)
+          && canManageBudgets(orgId)
+          && isValidBudgetPlan(incoming())
+          && incoming().id == existing().id
+          && incoming().organizationId == existing().organizationId
+          && incoming().projectId == existing().projectId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['crisisId', 'recoveryPlanId', 'currency', 'availableBudget', 'categories', 'assumptions', 'shockParams', 'updatedByUid', 'updatedAt']);
+        allow delete: if isValidId(orgId) && isValidId(budgetId) && isOrgOwner(orgId);
+      }
+
+      // Tenant Immutable Audit Logs
+      match /auditLogs/{logId} {
+        allow get, list: if isOrgOwner(orgId) || isPlatformAdmin();
+        allow create: if isValidId(orgId) && isValidId(logId)
+          && isAuthorizedWorkspacePrincipal()
+          && isUserNotSuspended()
+          && isValidAuditLog(incoming())
+          && incoming().id == logId
+          && incoming().organizationId == orgId
+          && incoming().actorUid == request.auth.uid
+          && request.auth.token.email is string
+          && incoming().actorEmail.lower() == request.auth.token.email.lower()
+          && incoming().createdAt == request.time
+          && (
+            (isActiveMember(orgId) && memberRole(orgId) in ['owner', 'project_manager', 'financial_analyst', 'reviewer'])
+            || (
+              !exists(/databases/$(database)/documents/organizations/$(orgId))
+              && existsAfter(memberPath(orgId, request.auth.uid))
+              && getAfter(memberPath(orgId, request.auth.uid)).data.role == 'owner'
+              && getAfter(memberPath(orgId, request.auth.uid)).data.uid == request.auth.uid
+            )
+          );
+        allow update, delete: if false;
+      }
+
+      // Tenant Chunked Documents (strictly isolated to active organization members — zero cross-tenant reads)
+      match /documents/{docId} {
+        allow get: if isValidId(orgId) && isValidId(docId) && isActiveMember(orgId);
+        allow list: if isValidId(orgId) && isActiveMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(docId)
+          && isActiveMember(orgId)
+          && memberRole(orgId) in ['owner', 'project_manager', 'financial_analyst']
+          && isValidTenantDocument(incoming())
+          && incoming().id == docId
+          && incoming().organizationId == orgId
+          && incoming().uploadedByUid == request.auth.uid
+          && (!('projectId' in incoming()) || exists(/databases/$(database)/documents/organizations/$(orgId)/projects/$(incoming().projectId)))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(orgId) && isValidId(docId)
+          && isActiveMember(orgId)
+          && memberRole(orgId) in ['owner', 'project_manager'];
+
+        match /chunks/{chunkId} {
+          allow get: if isValidId(orgId) && isValidId(docId) && isValidId(chunkId) && isActiveMember(orgId);
+          allow list: if isValidId(orgId) && isValidId(docId) && isActiveMember(orgId);
+          allow create: if isValidId(orgId) && isValidId(docId) && isValidId(chunkId)
+            && isActiveMember(orgId)
+            && memberRole(orgId) in ['owner', 'project_manager', 'financial_analyst']
+            && isValidTenantDocumentChunk(incoming())
+            && incoming().id == chunkId
+            && incoming().organizationId == orgId
+            && incoming().docId == docId
+            && incoming().uploadedByUid == request.auth.uid
+            && exists(/databases/$(database)/documents/organizations/$(orgId)/documents/$(docId))
+            && incoming().chunkIndex < get(/databases/$(database)/documents/organizations/$(orgId)/documents/$(docId)).data.chunkCount
+            && incoming().createdAt == request.time;
+          allow update: if false;
+          allow delete: if isValidId(orgId) && isValidId(docId) && isValidId(chunkId)
+            && isActiveMember(orgId)
+            && memberRole(orgId) in ['owner', 'project_manager'];
+        }
+      }
+
+      // Tenant Persisted Document Analyses
+      match /documentAnalyses/{docId} {
+        allow get: if isValidId(orgId) && isValidId(docId) && isActiveMember(orgId);
+        allow list: if isValidId(orgId) && isActiveMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(docId)
+          && isActiveMember(orgId)
+          && memberRole(orgId) in ['owner', 'project_manager', 'financial_analyst']
+          && isValidTenantDocumentAnalysis(incoming())
+          && incoming().id == docId
+          && incoming().docId == docId
+          && incoming().organizationId == orgId
+          && incoming().createdByUid == request.auth.uid
+          && exists(/databases/$(database)/documents/organizations/$(orgId)/documents/$(docId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(docId)
+          && isActiveMember(orgId)
+          && memberRole(orgId) in ['owner', 'project_manager', 'financial_analyst']
+          && isValidTenantDocumentAnalysis(incoming())
+          && incoming().id == existing().id
+          && incoming().docId == existing().docId
+          && incoming().organizationId == existing().organizationId
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['analyzedAt', 'analysisJson', 'createdByUid', 'updatedAt']);
+        allow delete: if isValidId(orgId) && isValidId(docId)
+          && isActiveMember(orgId)
+          && memberRole(orgId) in ['owner', 'project_manager'];
+      }
+
+      // Tenant Document Human Approval Snapshots
+      match /documentApprovals/{approvalId} {
+        allow get: if isValidId(orgId) && isValidId(approvalId) && isActiveMember(orgId);
+        allow list: if isValidId(orgId) && isActiveMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(approvalId)
+          && isActiveMember(orgId)
+          && memberRole(orgId) in ['owner', 'project_manager', 'financial_analyst']
+          && isValidTenantDocumentApproval(incoming())
+          && incoming().id == approvalId
+          && incoming().organizationId == orgId
+          && incoming().approvedByUid == request.auth.uid
+          && exists(/databases/$(database)/documents/organizations/$(orgId)/projects/$(incoming().projectId))
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(orgId) && isValidId(approvalId) && isOrgOwner(orgId);
+      }
+
+      // 7k. Encrypted External OAuth Secrets (AES-256-GCM ciphertext only; owner & project_manager only)
+      match /integrationSecrets/{provider} {
+        allow get: if isValidId(orgId)
+          && provider in ['trello', 'asana']
+          && canManageProjects(orgId);
+        allow list: if false;
+        allow create, update: if isValidId(orgId)
+          && provider in ['trello', 'asana']
+          && canManageProjects(orgId)
+          && isValidIntegrationSecret(incoming())
+          && incoming().provider == provider
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(orgId)
+          && provider in ['trello', 'asana']
+          && canManageProjects(orgId);
+      }
+
+      // 7l. Public Non-Secret Integration Status Metadata (readable by active org members; never stores tokens)
+      match /integrationStatus/{provider} {
+        allow get, list: if isValidId(orgId) && isActiveMember(orgId);
+        allow create, update: if isValidId(orgId)
+          && provider in ['trello', 'asana']
+          && canManageProjects(orgId)
+          && isValidIntegrationStatus(incoming())
+          && incoming().provider == provider
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(orgId)
+          && provider in ['trello', 'asana']
+          && canManageProjects(orgId);
+      }
+
+      // 7m. Immutable Integration Synchronization Logs
+      match /integrationSyncLogs/{logId} {
+        allow get, list: if isValidId(orgId)
+          && isActiveMember(orgId)
+          && memberRole(orgId) in ['owner', 'project_manager', 'financial_analyst', 'reviewer'];
+        allow create: if isValidId(orgId)
+          && isValidId(logId)
+          && canManageProjects(orgId)
+          && isValidIntegrationSyncLog(incoming())
+          && incoming().id == logId
+          && incoming().actorUid == request.auth.uid
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(orgId) && isValidId(logId) && isOrgOwner(orgId);
+      }
+
+      // 7n. Persisted Integration Field Mappings
+      match /integrationMappings/{mappingId} {
+        allow get: if isValidId(orgId)
+          && mappingId == 'default'
+          && isActiveMember(orgId)
+          && memberRole(orgId) in ['owner', 'project_manager', 'financial_analyst', 'reviewer'];
+        allow list: if false;
+        allow create, update: if isValidId(orgId)
+          && mappingId == 'default'
+          && canManageProjects(orgId)
+          && isValidIntegrationMappingConfig(incoming())
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(orgId) && mappingId == 'default' && isOrgOwner(orgId);
+      }
+
+      // 7o. Organization Donor Compliance Profiles (customizable per org; strict tenant isolation)
+      match /donorProfiles/{donorId} {
+        allow get, list: if isValidId(orgId) && isActiveMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(donorId)
+          && canManageCrisesAndRecovery(orgId)
+          && isValidDonorProfile(incoming())
+          && incoming().id == donorId
+          && incoming().organizationId == orgId
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(orgId) && isValidId(donorId)
+          && canManageCrisesAndRecovery(orgId)
+          && isValidDonorProfile(incoming())
+          && incoming().id == existing().id
+          && incoming().organizationId == existing().organizationId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'code', 'isTemplate', 'maxAdminBudgetSharePct', 'payloadJson', 'updatedByUid', 'updatedAt']);
+        allow delete: if isValidId(orgId) && isValidId(donorId) && canManageProjects(orgId);
+      }
+
+      // 7p. Append-Only Shock Simulation History (never overwrites or deletes historical runs)
+      match /shockRuns/{runId} {
+        allow get, list: if isValidId(orgId) && isActiveMember(orgId);
+        allow create: if isValidId(orgId) && isValidId(runId)
+          && canManageCrisesAndRecovery(orgId)
+          && isValidShockRun(incoming())
+          && incoming().id == runId
+          && incoming().organizationId == orgId
+          && incoming().createdByUid == request.auth.uid
+          && exists(/databases/$(database)/documents/organizations/$(orgId)/projects/$(incoming().projectId))
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+
+    // 8. Top-Level Staff Invitations (strictly scoped by ownerUid or verified invitedEmail)
+    match /invitations/{inviteId} {
+      allow get: if isValidId(inviteId)
+        && (
+          isOrgOwner(existing().organizationId)
+          || isPlatformAdmin()
+          || (
+            isVerifiedUser()
+            && request.auth.token.email is string
+            && existing().invitedEmail.lower() == request.auth.token.email.lower()
+          )
+        );
+      allow list: if (
+        isVerifiedUser()
+        && request.auth.token.email is string
+        && (resource.data.invitedEmail == request.auth.token.email.lower() || resource.data.invitedByUid == request.auth.uid)
+      ) || isPlatformAdmin();
+
+      allow create: if isValidId(inviteId)
+        && isOrgOwner(incoming().organizationId)
+        && isValidInvitation(incoming())
+        && incoming().id == inviteId
+        && incoming().status == 'pending'
+        && incoming().invitedByUid == request.auth.uid
+        && !('acceptedByUid' in incoming())
+        && incoming().invitedEmail == incoming().invitedEmail.lower()
+        && incoming().expiresAt > request.time
+        && incoming().expiresAt <= request.time + duration.value(30, 'd')
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(inviteId)
+        && isValidInvitation(incoming())
+        && incoming().id == existing().id
+        && incoming().organizationId == existing().organizationId
+        && incoming().organizationName == existing().organizationName
+        && incoming().invitedEmail == existing().invitedEmail
+        && incoming().role == existing().role
+        && incoming().permissions == existing().permissions
+        && incoming().invitedByUid == existing().invitedByUid
+        && incoming().expiresAt == existing().expiresAt
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status == 'pending'
+        && (
+          (
+            isOrgOwner(existing().organizationId)
+            && incoming().status == 'revoked'
+            && !('acceptedByUid' in incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+          || (
+            isVerifiedUser()
+            && isUserNotSuspended()
+            && request.auth.token.email is string
+            && request.auth.token.email.lower() == existing().invitedEmail.lower()
+            && existing().expiresAt > request.time
+            && incoming().status == 'accepted'
+            && incoming().acceptedByUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'updatedAt'])
+            && existsAfter(memberPath(existing().organizationId, request.auth.uid))
+            && getAfter(memberPath(existing().organizationId, request.auth.uid)).data.uid == request.auth.uid
+            && getAfter(memberPath(existing().organizationId, request.auth.uid)).data.organizationId == existing().organizationId
+            && getAfter(memberPath(existing().organizationId, request.auth.uid)).data.invitationId == inviteId
+            && getAfter(memberPath(existing().organizationId, request.auth.uid)).data.role == existing().role
+            && getAfter(memberPath(existing().organizationId, request.auth.uid)).data.permissions == existing().permissions
+            && getAfter(memberPath(existing().organizationId, request.auth.uid)).data.invitedByUid == existing().invitedByUid
+            && getAfter(memberPath(existing().organizationId, request.auth.uid)).data.status == 'active'
+          )
+        );
+
+      allow delete: if isValidId(inviteId) && isOrgOwner(existing().organizationId);
+    }
+
+    // 9. Platform Invitations (5 Tester Slots & Platform Team Admin Invitations)
+    match /platformInvitations/{inviteId} {
+      allow get: if isValidId(inviteId)
+        && (
+          isPlatformAdmin()
+          || (
+            isSignedIn()
+            && request.auth.token.email is string
+            && existing().invitedEmail.lower() == request.auth.token.email.lower()
+          )
+        );
+      allow list: if isPlatformAdmin()
+        || (
+          isSignedIn()
+          && request.auth.token.email is string
+          && resource.data.invitedEmail == request.auth.token.email.lower()
+        );
+
+      allow create: if isValidId(inviteId)
+        && isValidPlatformInvitation(incoming())
+        && incoming().id == inviteId
+        && incoming().status == 'pending'
+        && incoming().invitedByUid == request.auth.uid
+        && !('acceptedByUid' in incoming())
+        && incoming().invitedEmail == incoming().invitedEmail.lower()
+        && incoming().expiresAt > request.time
+        && incoming().expiresAt <= request.time + duration.value(60, 'd')
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().slotType == 'team_admin' && isSuperAdmin())
+          || (incoming().slotType == 'tester_slot' && hasAdminPermission('manage_testers'))
+        );
+
+      allow update: if isValidId(inviteId)
+        && isValidPlatformInvitation(incoming())
+        && incoming().id == existing().id
+        && incoming().slotType == existing().slotType
+        && incoming().invitedEmail == existing().invitedEmail
+        && incoming().invitedByUid == existing().invitedByUid
+        && incoming().expiresAt == existing().expiresAt
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status == 'pending'
+        && (
+          (
+            ((existing().slotType == 'team_admin' && isSuperAdmin()) || (existing().slotType == 'tester_slot' && hasAdminPermission('manage_testers')))
+            && incoming().status == 'revoked'
+            && !('acceptedByUid' in incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+          || (
+            isVerifiedUser()
+            && isUserNotSuspended()
+            && request.auth.token.email is string
+            && request.auth.token.email.lower() == existing().invitedEmail.lower()
+            && existing().expiresAt > request.time
+            && incoming().status == 'accepted'
+            && incoming().acceptedByUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(inviteId) && isSuperAdmin();
+    }
+
+    // 10. Immutable Platform Governance Audit Logs
+    match /platformAuditLogs/{logId} {
+      allow get, list: if hasAdminPermission('view_audit_logs');
+      allow create: if isValidId(logId)
+        && isPlatformAdmin()
+        && isValidPlatformAuditLog(incoming())
+        && incoming().id == logId
+        && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // 11. Platform Settings (Public non-PII landing config, Super Admin write only)
+    match /platformSettings/{docId} {
+      allow get: if docId == 'config';
+      allow list: if false;
+      allow create, update: if docId == 'config'
+        && isSuperAdmin()
+        && isValidPlatformSettings(incoming())
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 12. Subscription Plans (Read by signed-in users, managed by Super Admin / package admins)
+    match /subscriptionPlans/{planId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isValidId(planId)
+        && hasAdminPermission('manage_packages')
+        && isValidSubscriptionPlan(incoming())
+        && incoming().id == planId
+        && incoming().updatedAt == request.time;
+      allow delete: if isSuperAdmin();
+    }
+
+    // 13. Manual Payment Submissions (Disabled in free_only mode; historical reads preserved for owner/admin)
+    match /paymentSubmissions/{submissionId} {
+      allow get: if isValidId(submissionId)
+        && (isPlatformAdmin() || isOrgOwner(existing().organizationId) || isVerifiedOwner(existing().submittedByUid));
+      allow list: if isPlatformAdmin() || (isVerifiedUser() && resource.data.submittedByUid == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    // 14. Project-Wide Spark Free-Tier Storage Safety Ledger (500 MB raw / 400 files ceiling across all orgs)
+    match /platformQuota/{quotaId} {
+      allow get: if quotaId == 'documentStorage' && isAuthorizedWorkspacePrincipal() && isUserNotSuspended();
+      allow list: if false;
+      allow create: if quotaId == 'documentStorage'
+        && isAuthorizedWorkspacePrincipal()
+        && isUserNotSuspended()
+        && isValidPlatformStorageQuota(incoming())
+        && incoming().totalFiles >= 0 && incoming().totalFiles <= 1
+        && incoming().totalRawBytes >= 0 && incoming().totalRawBytes <= 2097152
+        && incoming().updatedAt == request.time;
+      allow update: if quotaId == 'documentStorage'
+        && isAuthorizedWorkspacePrincipal()
+        && isUserNotSuspended()
+        && isValidPlatformStorageQuota(incoming())
+        && incoming().id == existing().id
+        && incoming().maxRawBytes == existing().maxRawBytes
+        && incoming().maxFiles == existing().maxFiles
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['totalRawBytes', 'totalFiles', 'updatedAt'])
+        && (
+          (
+            incoming().totalFiles == existing().totalFiles + 1
+            && incoming().totalRawBytes >= existing().totalRawBytes + 1
+            && incoming().totalRawBytes <= existing().totalRawBytes + 2097152
+          )
+          || (
+            incoming().totalFiles == existing().totalFiles - 1
+            && incoming().totalRawBytes <= existing().totalRawBytes
+            && existing().totalRawBytes - incoming().totalRawBytes <= 2097152
+          )
+        );
+      allow delete: if false;
+    }
+  }
+}
